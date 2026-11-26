@@ -1,11 +1,11 @@
 mod common;
 
-use rand::{thread_rng, Rng};
+use rand::{Rng, thread_rng};
 
 use sled::*;
 
 use sled::{
-    pin, BatchManifest, Log, LogKind, LogRead, Lsn, PageId, SEG_HEADER_LEN,
+    BatchManifest, Log, LogKind, LogRead, Lsn, PageId, SEG_HEADER_LEN, pin,
 };
 
 const PID: PageId = 4;
@@ -295,7 +295,7 @@ fn log_chunky_iterator() {
         config.segment_size - (MAX_MSG_HEADER_LEN + SEG_HEADER_LEN);
 
     for i in PID..1000 {
-        let len = thread_rng().gen_range(0, max_valid_size * 2);
+        let len = thread_rng().gen_range(0..max_valid_size * 2);
         let item = thread_rng().gen::<u8>();
         let buf = IVec::from(vec![item; len]);
         let abort = thread_rng().gen::<bool>();

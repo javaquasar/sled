@@ -3,7 +3,7 @@ mod common;
 use std::convert::TryFrom;
 use std::env::{self, VarError};
 use std::mem::size_of;
-use std::process::{exit, Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, exit};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
@@ -125,7 +125,7 @@ fn slice_to_u32(b: &[u8]) -> u32 {
 
 fn spawn_killah() {
     thread::spawn(|| {
-        let runtime = rand::thread_rng().gen_range(0, 60);
+        let runtime = rand::thread_rng().gen_range(0..60);
         thread::sleep(Duration::from_millis(runtime));
         exit(9);
     });
@@ -160,7 +160,7 @@ fn run_inner(config: Config) {
         let key = u32_to_vec((hu % CYCLE) as u32);
 
         let mut value = u32_to_vec((hu / CYCLE) as u32);
-        let additional_len = rand::thread_rng().gen_range(0, SEGMENT_SIZE / 3);
+        let additional_len = rand::thread_rng().gen_range(0..SEGMENT_SIZE / 3);
         value.append(&mut vec![0u8; additional_len]);
 
         tree.insert(&key, value).unwrap();
@@ -212,7 +212,7 @@ fn run_batches_inner(db: sled::Db) {
         } else {
             for key in 0..BATCH_SIZE {
                 let mut value = base_value.clone();
-                let additional_len = rng.gen_range(0, SEGMENT_SIZE / 3);
+                let additional_len = rng.gen_range(0..SEGMENT_SIZE / 3);
                 value.append(&mut vec![0u8; additional_len]);
 
                 batch.insert(u32_to_vec(key), value);

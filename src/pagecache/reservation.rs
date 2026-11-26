@@ -133,7 +133,7 @@ impl<'a> Reservation<'a> {
             std::ptr::copy_nonoverlapping(
                 crc32_arr.as_ptr(),
                 self.buf.as_mut_ptr(),
-                std::mem::size_of::<u32>(),
+                size_of::<u32>(),
             );
         }
         self.log.exit_reservation(&self.iobuf)?;

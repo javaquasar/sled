@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::convert::TryInto;
 use std::sync::Mutex;
 
-use quickcheck::{Arbitrary, Gen, QuickCheck, StdGen};
-use rand::{seq::SliceRandom, Rng};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use sled::*;
 
@@ -31,11 +31,12 @@ enum BatchOp {
 }
 
 impl Arbitrary for BatchOp {
-    fn arbitrary<G: Gen>(g: &mut G) -> BatchOp {
-        if g.gen_ratio(1, 2) {
+    fn arbitrary(g: &mut Gen) -> BatchOp {
+        let mut rng = StdRng::seed_from_u64(u64::arbitrary(g));
+        if rng.gen_ratio(1, 2) {
             BatchOp::Set
         } else {
-            BatchOp::Del(g.gen::<u8>())
+            BatchOp::Del(rng.gen::<u8>())
         }
     }
 }
@@ -43,7 +44,8 @@ impl Arbitrary for BatchOp {
 use self::Op::*;
 
 impl Arbitrary for Op {
-    fn arbitrary<G: Gen>(g: &mut G) -> Op {
+    fn arbitrary(g: &mut Gen) -> Op {
+        let mut rng = StdRng::seed_from_u64(u64::arbitrary(g));
         let fail_points = vec![
             "buffer write",
             "zero garbage segment",
@@ -68,19 +70,22 @@ impl Arbitrary for Op {
             "file truncation",
         ];
 
-        if g.gen_bool(1. / 30.) {
-            return FailPoint(fail_points.choose(g).unwrap(), g.gen::<u64>());
+        if rng.gen_bool(1. / 30.) {
+            return FailPoint(
+                *g.choose(&fail_points).unwrap(),
+                rng.gen::<u64>(),
+            );
         }
 
-        if g.gen_bool(1. / 10.) {
+        if rng.gen_bool(1. / 10.) {
             return Restart;
         }
 
-        let choice = g.gen_range(0, 5);
+        let choice = rng.gen_range(0..5);
 
         match choice {
             0 => Set,
-            1 => Del(g.gen::<u8>()),
+            1 => Del(rng.gen::<u8>()),
             2 => Id,
             3 => Batched(Arbitrary::arbitrary(g)),
             4 => Flush,
@@ -514,7 +519,7 @@ fn quickcheck_tree_with_failpoints() {
     let generator_sz = 100;
 
     QuickCheck::new()
-        .gen(StdGen::new(rand::thread_rng(), generator_sz))
+        .rng(Gen::new(generator_sz))
         .tests(n_tests)
         .quickcheck(prop_tree_crashes_nicely as fn(Vec<Op>, bool) -> bool);
 }

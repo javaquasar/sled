@@ -336,14 +336,14 @@ pub struct CacheInfo {
 
 #[cfg(test)]
 impl quickcheck::Arbitrary for CacheInfo {
-    fn arbitrary<G: quickcheck::Gen>(g: &mut G) -> CacheInfo {
-        use rand::Rng;
+    fn arbitrary(g: &mut quickcheck::Gen) -> CacheInfo {
+        use quickcheck::Arbitrary;
 
         CacheInfo {
-            ts: g.gen(),
-            lsn: g.gen(),
+            ts: Arbitrary::arbitrary(g),
+            lsn: Arbitrary::arbitrary(g),
             pointer: DiskPtr::arbitrary(g),
-            log_size: g.gen(),
+            log_size: Arbitrary::arbitrary(g),
         }
     }
 }
@@ -1432,7 +1432,7 @@ impl PageCache {
     fn logical_size_of_all_pages(&self) -> Result<u64> {
         let guard = pin();
         let meta_size = self.get_meta(&guard)?.rss();
-        let idgen_size = std::mem::size_of::<u64>() as u64;
+        let idgen_size = size_of::<u64>() as u64;
 
         let mut ret = meta_size + idgen_size;
         let min_pid = COUNTER_PID + 1;

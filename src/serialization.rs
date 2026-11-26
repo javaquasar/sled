@@ -43,7 +43,7 @@ pub trait Serialize: Sized {
 // sidestepping Rust's limitations in reasoning
 // about lifetimes.
 //
-// ☑ Checked with Miri by Tyler on 2019-12-12
+// â˜‘ Checked with Miri by Tyler on 2019-12-12
 #[allow(unsafe_code)]
 fn scoot(buf: &mut &mut [u8], amount: usize) {
     assert!(buf.len() >= amount);
@@ -810,32 +810,38 @@ where
 #[cfg(test)]
 mod qc {
     use quickcheck::{Arbitrary, Gen};
-    use rand::Rng;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::pagecache::MessageKind;
 
+    fn uniform_rng(g: &mut Gen) -> StdRng {
+        StdRng::seed_from_u64(u64::arbitrary(g))
+    }
+
     impl Arbitrary for MessageHeader {
-        fn arbitrary<G: Gen>(g: &mut G) -> MessageHeader {
+        fn arbitrary(g: &mut Gen) -> MessageHeader {
+            let mut rng = uniform_rng(g);
             MessageHeader {
-                crc32: g.gen(),
-                len: g.gen(),
+                crc32: rng.gen(),
+                len: rng.gen(),
                 kind: MessageKind::arbitrary(g),
                 segment_number: SegmentNumber(SpreadU64::arbitrary(g).0),
-                pid: g.gen(),
+                pid: rng.gen(),
             }
         }
     }
 
     impl Arbitrary for MessageKind {
-        fn arbitrary<G: Gen>(g: &mut G) -> MessageKind {
-            g.gen_range(0, 12).into()
+        fn arbitrary(g: &mut Gen) -> MessageKind {
+            uniform_rng(g).gen_range(0..12).into()
         }
     }
 
     impl Arbitrary for Data {
-        fn arbitrary<G: Gen>(g: &mut G) -> Data {
-            if g.gen() {
+        fn arbitrary(g: &mut Gen) -> Data {
+            let mut rng = uniform_rng(g);
+            if rng.gen() {
                 let keys = Arbitrary::arbitrary(g);
                 let mut values = vec![];
                 for _ in &keys {
@@ -887,7 +893,7 @@ mod qc {
     }
 
     impl Arbitrary for Node {
-        fn arbitrary<G: Gen>(g: &mut G) -> Node {
+        fn arbitrary(g: &mut Gen) -> Node {
             let next: Option<NonZeroU64> = Arbitrary::arbitrary(g);
 
             let merging_child: Option<NonZeroU64> = Arbitrary::arbitrary(g);
@@ -924,8 +930,8 @@ mod qc {
     }
 
     impl Arbitrary for Link {
-        fn arbitrary<G: Gen>(g: &mut G) -> Link {
-            let discriminant = g.gen_range(0, 5);
+        fn arbitrary(g: &mut Gen) -> Link {
+            let discriminant = uniform_rng(g).gen_range(0..5);
             match discriminant {
                 0 => Link::Set(IVec::arbitrary(g), IVec::arbitrary(g)),
                 1 => Link::Del(IVec::arbitrary(g)),
@@ -938,7 +944,7 @@ mod qc {
     }
 
     impl Arbitrary for IVec {
-        fn arbitrary<G: Gen>(g: &mut G) -> IVec {
+        fn arbitrary(g: &mut Gen) -> IVec {
             let v: Vec<u8> = Arbitrary::arbitrary(g);
             v.into()
         }
@@ -950,7 +956,7 @@ mod qc {
     }
 
     impl Arbitrary for Meta {
-        fn arbitrary<G: Gen>(g: &mut G) -> Meta {
+        fn arbitrary(g: &mut Gen) -> Meta {
             Meta { inner: Arbitrary::arbitrary(g) }
         }
 
@@ -960,39 +966,42 @@ mod qc {
     }
 
     impl Arbitrary for DiskPtr {
-        fn arbitrary<G: Gen>(g: &mut G) -> DiskPtr {
-            if g.gen() {
-                DiskPtr::Inline(g.gen())
+        fn arbitrary(g: &mut Gen) -> DiskPtr {
+            let mut rng = uniform_rng(g);
+            if rng.gen() {
+                DiskPtr::Inline(rng.gen())
             } else {
-                DiskPtr::Blob(g.gen(), g.gen())
+                DiskPtr::Blob(rng.gen(), rng.gen())
             }
         }
     }
 
     impl Arbitrary for PageState {
-        fn arbitrary<G: Gen>(g: &mut G) -> PageState {
-            if g.gen() {
+        fn arbitrary(g: &mut Gen) -> PageState {
+            let mut rng = uniform_rng(g);
+            if rng.gen() {
                 // don't generate 255 because we add 1 to this
                 // number in PageState::serialize_into to account
                 // for the base fragment
-                let n = g.gen_range(0, 255);
+                let n = rng.gen_range(0..255);
 
-                let base = (g.gen(), DiskPtr::arbitrary(g), g.gen());
+                let base = (rng.gen(), DiskPtr::arbitrary(g), rng.gen());
                 let frags = (0..n)
-                    .map(|_| (g.gen(), DiskPtr::arbitrary(g), g.gen()))
+                    .map(|_| (rng.gen(), DiskPtr::arbitrary(g), rng.gen()))
                     .collect();
                 PageState::Present { base, frags }
             } else {
-                PageState::Free(g.gen(), DiskPtr::arbitrary(g))
+                PageState::Free(rng.gen(), DiskPtr::arbitrary(g))
             }
         }
     }
 
     impl Arbitrary for Snapshot {
-        fn arbitrary<G: Gen>(g: &mut G) -> Snapshot {
+        fn arbitrary(g: &mut Gen) -> Snapshot {
+            let mut rng = uniform_rng(g);
             Snapshot {
-                stable_lsn: g.gen(),
-                active_segment: g.gen(),
+                stable_lsn: rng.gen(),
+                active_segment: rng.gen(),
                 pt: Arbitrary::arbitrary(g),
             }
         }
@@ -1002,9 +1011,10 @@ mod qc {
     struct SpreadI64(i64);
 
     impl Arbitrary for SpreadI64 {
-        fn arbitrary<G: Gen>(g: &mut G) -> SpreadI64 {
-            let uniform = g.gen::<i64>();
-            let shift = g.gen_range(0, 64);
+        fn arbitrary(g: &mut Gen) -> SpreadI64 {
+            let mut rng = uniform_rng(g);
+            let uniform = rng.gen::<i64>();
+            let shift = rng.gen_range(0..64);
             SpreadI64(uniform >> shift)
         }
     }
@@ -1013,9 +1023,10 @@ mod qc {
     struct SpreadU64(u64);
 
     impl Arbitrary for SpreadU64 {
-        fn arbitrary<G: Gen>(g: &mut G) -> SpreadU64 {
-            let uniform = g.gen::<u64>();
-            let shift = g.gen_range(0, 64);
+        fn arbitrary(g: &mut Gen) -> SpreadU64 {
+            let mut rng = uniform_rng(g);
+            let uniform = rng.gen::<u64>();
+            let shift = rng.gen_range(0..64);
             SpreadU64(uniform >> shift)
         }
     }

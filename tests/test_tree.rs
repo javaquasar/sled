@@ -6,14 +6,15 @@ use std::{sync::Arc, time::Duration};
 #[allow(unused_imports)]
 use log::{debug, warn};
 
-use quickcheck::{QuickCheck, StdGen};
+use quickcheck::{Gen, QuickCheck};
 
 use sled::Transactional;
 use sled::{transaction::*, *};
 
 use tree::{
-    prop_tree_matches_btreemap, Key,
+    Key,
     Op::{self, *},
+    prop_tree_matches_btreemap,
 };
 
 const N_THREADS: usize = 10;
@@ -497,7 +498,7 @@ fn concurrent_tree_transactions() -> TransactionResult<()> {
         let barrier = barrier.clone();
         let thread = std::thread::spawn(move || {
             barrier.wait();
-            let sub = db.watch_prefix(b"k1");
+            let mut sub = db.watch_prefix(b"k1");
             drop(db);
 
             while sub.next_timeout(Duration::from_millis(100)).is_ok() {}
@@ -978,7 +979,7 @@ fn quickcheck_tree_matches_btreemap() {
     let n_tests = if cfg!(windows) { 25 } else { 100 };
 
     QuickCheck::new()
-        .gen(StdGen::new(rand::thread_rng(), 1000))
+        .rng(Gen::new(1000))
         .tests(n_tests)
         .max_tests(n_tests * 10)
         .quickcheck(

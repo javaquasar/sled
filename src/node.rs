@@ -39,7 +39,7 @@ impl Node {
     }
 
     pub(crate) fn rss(&self) -> u64 {
-        std::mem::size_of::<Node>() as u64
+        size_of::<Node>() as u64
             + self.lo.len() as u64
             + self.hi.len() as u64
             + self.data.rss()

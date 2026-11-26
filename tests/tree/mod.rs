@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, convert::TryInto, fmt, panic};
 
-use quickcheck::{Arbitrary, Gen, RngCore};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use quickcheck::{Arbitrary, Gen};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Gamma};
 
 use sled::*;
@@ -24,38 +24,6 @@ impl fmt::Debug for Key {
     }
 }
 
-struct SledGen {
-    r: StdRng,
-    size: usize,
-}
-
-impl Gen for SledGen {
-    fn size(&self) -> usize {
-        self.size
-    }
-}
-
-impl RngCore for SledGen {
-    fn next_u32(&mut self) -> u32 {
-        self.r.gen::<u32>()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.r.gen::<u64>()
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.r.fill_bytes(dest)
-    }
-
-    fn try_fill_bytes(
-        &mut self,
-        dest: &mut [u8],
-    ) -> std::result::Result<(), rand::Error> {
-        self.r.try_fill_bytes(dest)
-    }
-}
-
 pub fn fuzz_then_shrink(buf: &[u8]) {
     let use_compression = cfg!(feature = "compression")
         && !cfg!(miri)
@@ -64,12 +32,10 @@ pub fn fuzz_then_shrink(buf: &[u8]) {
     let ops: Vec<Op> = buf
         .chunks(2)
         .map(|chunk| {
-            let mut seed = [0_u8; 32];
-            seed[0..chunk.len()].copy_from_slice(chunk);
-            let rng: StdRng = SeedableRng::from_seed(seed);
-            let mut sled_rng = SledGen { r: rng, size: 2 };
-
-            Op::arbitrary(&mut sled_rng)
+            let low = chunk[0];
+            let high = chunk.get(1).copied().unwrap_or(0);
+            let seed = u64::from(u16::from_le_bytes([low, high]));
+            Op::arbitrary(&mut Gen::from_size_and_seed(2, seed))
         })
         .collect();
 
@@ -95,24 +61,26 @@ impl Arbitrary for Key {
     #![allow(clippy::cast_precision_loss)]
     #![allow(clippy::cast_sign_loss)]
 
-    fn arbitrary<G: Gen>(g: &mut G) -> Self {
-        if g.gen::<bool>() {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let mut rng = StdRng::seed_from_u64(u64::arbitrary(g));
+        if rng.gen::<bool>() {
             let gs = g.size();
             let gamma = Gamma::new(0.3, gs as f64).unwrap();
-            let v = gamma.sample(&mut rand::thread_rng());
+            let v = gamma.sample(&mut rng);
             let len = if v > 3000.0 { 10000 } else { (v % 300.) as usize };
 
-            let space = g.gen_range(0, gs) + 1;
+            let space = rng.gen_range(0..gs) + 1;
 
-            let inner = (0..len).map(|_| g.gen_range(0, space) as u8).collect();
+            let inner =
+                (0..len).map(|_| rng.gen_range(0..space) as u8).collect();
 
             Self(inner)
         } else {
-            let len = g.gen_range(0, 2);
+            let len = rng.gen_range(0..2);
             let mut inner = vec![];
 
             for _ in 0..len {
-                inner.push(g.gen::<u8>());
+                inner.push(rng.gen::<u8>());
             }
 
             Self(inner)
@@ -147,22 +115,23 @@ pub enum Op {
 use self::Op::{Cas, Del, Get, GetGt, GetLt, Merge, Restart, Scan, Set};
 
 impl Arbitrary for Op {
-    fn arbitrary<G: Gen>(g: &mut G) -> Self {
-        if g.gen_bool(1. / 10.) {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let mut rng = StdRng::seed_from_u64(u64::arbitrary(g));
+        if rng.gen_bool(1. / 10.) {
             return Restart;
         }
 
-        let choice = g.gen_range(0, 8);
+        let choice = rng.gen_range(0..8);
 
         match choice {
-            0 => Set(Key::arbitrary(g), g.gen::<u8>()),
-            1 => Merge(Key::arbitrary(g), g.gen::<u8>()),
+            0 => Set(Key::arbitrary(g), rng.gen::<u8>()),
+            1 => Merge(Key::arbitrary(g), rng.gen::<u8>()),
             2 => Get(Key::arbitrary(g)),
             3 => GetLt(Key::arbitrary(g)),
             4 => GetGt(Key::arbitrary(g)),
             5 => Del(Key::arbitrary(g)),
-            6 => Cas(Key::arbitrary(g), g.gen::<u8>(), g.gen::<u8>()),
-            7 => Scan(Key::arbitrary(g), g.gen_range(-40, 40)),
+            6 => Cas(Key::arbitrary(g), rng.gen::<u8>(), rng.gen::<u8>()),
+            7 => Scan(Key::arbitrary(g), rng.gen_range(-40..40)),
             _ => panic!("impossible choice"),
         }
     }
