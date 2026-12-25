@@ -1014,6 +1014,42 @@ pub(in crate::pagecache) fn flush(iobufs: &Arc<IoBufs>) -> Result<usize> {
     make_stable(iobufs, max_reserved_lsn)
 }
 
+// A sealed buffer cannot be resubmitted by the next flush. Publish a
+// terminal error even if the worker never started, then wake waiters that
+// check the error under the intervals mutex.
+fn fail_sealed(io: &IoBufs, error: Error) {
+    io.config.set_global_error(error);
+    drop(io.intervals.lock());
+    let _notified = io.interval_updated.notify_all();
+}
+
+pub(super) fn submit_sealed(
+    io: &Arc<IoBufs>,
+    buffer: &Arc<IoBuf>,
+) -> Result<OneShot<()>> {
+    let owner = io.clone();
+    let buffer = buffer.clone();
+    threadpool::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || owner.write_to_log(&buffer),
+        ));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                error!("failed to write sealed buffer {}: {:?}", buffer.lsn, error);
+                fail_sealed(&owner, error);
+            }
+            Err(panic) => {
+                fail_sealed(&owner, Error::ReportableBug(
+                    "sealed buffer writer panicked".to_string(),
+                ));
+                std::panic::resume_unwind(panic);
+            }
+        }
+    })
+    .inspect_err(|error| fail_sealed(io, error.clone()))
+}
+
 /// Attempt to seal the current IO buffer, possibly
 /// writing it to disk if there are no other writers
 /// operating on it.
@@ -1178,28 +1214,7 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
             "asynchronously writing iobuf with lsn {} to log from maybe_seal",
             lsn
         );
-        let iobufs = iobufs.clone();
-        let iobuf = iobuf.clone();
-        let _result = threadpool::spawn(move || {
-            if let Err(e) = iobufs.write_to_log(&iobuf) {
-                error!(
-                    "hit error while writing iobuf with lsn {}: {:?}",
-                    lsn, e
-                );
-
-                // store error before notifying so that waiting threads will see
-                // it
-                iobufs.config.set_global_error(e);
-
-                let intervals = iobufs.intervals.lock();
-
-                // having held the mutex makes this linearized
-                // with the notify below.
-                drop(intervals);
-
-                let _notified = iobufs.interval_updated.notify_all();
-            }
-        })?;
+        let _result = submit_sealed(iobufs, iobuf)?;
 
         #[cfg(feature = "event_log")]
         _result.wait();
@@ -1234,4 +1249,48 @@ impl Debug for IoBuf {
             header::is_sealed(header)
         ))
     }
+}
+
+#[test]
+#[cfg(all(
+    not(miri),
+    any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )
+))]
+fn failed_submission_wakes_waiter_and_refuses_subsequent_flush() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let db = Config::new().temporary(true).flush_every_ms(None).open().unwrap();
+    db.flush().unwrap();
+    db.insert(b"dirty", b"uncommitted").unwrap();
+    let io = db.context.pagecache.log.iobufs.clone();
+    let buffer = io.current_iobuf();
+    let (done, completion) = mpsc::channel();
+    threadpool::FAIL_SUBMIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            assert!(header::is_sealed(buffer.get_header()));
+            let (ready, waiting) = mpsc::channel();
+            let _waiter = thread::spawn(move || {
+                let mut guard = io.intervals.lock();
+                assert!(io.config.global_error().is_ok());
+                ready.send(()).unwrap();
+                while io.config.global_error().is_ok() {
+                    io.interval_updated.wait(&mut guard);
+                }
+                drop(guard);
+                done.send(flush(&io).is_err()).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+    });
+    assert!(db.flush().is_err());
+    assert!(completion.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(db.flush().is_err());
 }

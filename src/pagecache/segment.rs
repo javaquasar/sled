@@ -95,7 +95,6 @@ pub(crate) struct SegmentAccountant {
     max_stabilized_lsn: Lsn,
     segment_cleaner: SegmentCleaner,
     ordering: BTreeMap<Lsn, LogOffset>,
-    async_truncations: BTreeMap<LogOffset, OneShot<Result<()>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -484,7 +483,6 @@ impl SegmentAccountant {
             max_stabilized_lsn: -1,
             segment_cleaner,
             ordering: BTreeMap::default(),
-            async_truncations: BTreeMap::default(),
         };
 
         ret.initialize_from_snapshot(snapshot)?;
@@ -642,12 +640,6 @@ impl SegmentAccountant {
             )?;
         }
 
-        // we want to complete all truncations because
-        // they could cause calls to `next` to block.
-        for (_, promise) in self.async_truncations.split_off(&0) {
-            promise.wait().expect("threadpool should not crash")?;
-        }
-
         for (idx, segment_lsn) in maybe_clean {
             self.possibly_clean_or_free_segment(idx, segment_lsn)?;
         }
@@ -710,7 +702,6 @@ impl SegmentAccountant {
         while self.tip != 0 && self.free.len() > laziness_factor {
             let last_segment = self.tip - self.config.segment_size as LogOffset;
             if self.free.contains(&last_segment) {
-                self.free.remove(&last_segment);
                 self.truncate(last_segment)?;
             } else {
                 break;
@@ -981,18 +972,6 @@ impl SegmentAccountant {
     fn bump_tip(&mut self) -> Result<LogOffset> {
         let lid = self.tip;
 
-        let truncations = self.async_truncations.split_off(&lid);
-
-        for (_at, truncation) in truncations {
-            match truncation.wait().unwrap() {
-                Ok(()) => {}
-                Err(error) => {
-                    error!("failed to shrink file: {:?}", error);
-                    return Err(error);
-                }
-            }
-        }
-
         self.tip += self.config.segment_size as LogOffset;
 
         trace!("advancing file tip from {} to {}", lid, self.tip);
@@ -1002,6 +981,7 @@ impl SegmentAccountant {
 
     /// Returns the next offset to write a new segment in.
     pub(super) fn next(&mut self, lsn: Lsn) -> Result<LogOffset> {
+        self.config.global_error()?;
         let _measure = Measure::new(&M.accountant_next);
 
         assert_eq!(
@@ -1076,43 +1056,36 @@ impl SegmentAccountant {
             .collect()
     }
 
-    // truncate the file to the desired length
+    // Never wait for work on the log writer pool under the accountant
+    // lock. Both operations must succeed before we can reuse the tail.
     fn truncate(&mut self, at: LogOffset) -> Result<()> {
-        trace!("asynchronously truncating file to length {}", at);
+        self.truncate_with(
+            at,
+            |file, len| file.set_len(len),
+            |file| file.sync_all(),
+        )
+    }
 
-        assert_eq!(
-            at % self.config.segment_size as LogOffset,
-            0,
-            "new length must be io-buf-len aligned"
-        );
-
-        self.tip = at;
-
-        assert!(!self.free.contains(&at), "double-free of a segment occurred");
-
-        let (completer, promise) = OneShot::pair();
-
-        let config = self.config.clone();
-
-        io_fail!(&config, "file truncation");
-        threadpool::spawn(move || {
-            debug!("truncating file to length {}", at);
-            let res = config
-                .file
-                .set_len(at)
-                .and_then(|_| config.file.sync_all())
-                .map_err(|e| e.into());
-            completer.fill(res);
-        })?;
-
-        if self.async_truncations.insert(at, promise).is_some() {
-            panic!(
-                "somehow segment {} was truncated before \
-                 the previous truncation completed",
-                at
-            );
+    fn truncate_with(
+        &mut self,
+        at: LogOffset,
+        resize: impl FnOnce(&std::fs::File, LogOffset) -> std::io::Result<()>,
+        sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.config.global_error()?;
+        assert_eq!(at % self.config.segment_size as LogOffset, 0);
+        assert_eq!(at + self.config.segment_size as LogOffset, self.tip);
+        assert!(self.free.contains(&at));
+        io_fail!(self.config, "file truncation");
+        let file = &self.config.file;
+        if let Err(e) = resize(file, at).and_then(|_| sync(file)) {
+            // A successful resize followed by failed sync cannot be undone.
+            let error = Error::from(e);
+            self.config.set_global_error(error.clone());
+            return Err(error);
         }
-
+        self.free.remove(&at);
+        self.tip = at;
         Ok(())
     }
 
@@ -1126,5 +1099,62 @@ impl SegmentAccountant {
         }
 
         idx
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::*;
+
+    #[test]
+    #[allow(deprecated)]
+    fn tail_is_reusable_only_after_resize_and_sync() {
+        for failure in 0..3 {
+            let config = Config::new().temporary(true).build();
+            let at = config.segment_size as LogOffset;
+            let mut sa = SegmentAccountant {
+                config,
+                segments: vec![],
+                free: [0, at].iter().copied().collect(),
+                tip: 2 * at,
+                max_stabilized_lsn: -1,
+                segment_cleaner: SegmentCleaner::default(),
+                ordering: BTreeMap::new(),
+            };
+            sa.config.file.set_len(sa.tip).unwrap();
+            let result = sa.truncate_with(
+                at,
+                |file, n| {
+                    if failure == 1 {
+                        return Err(std::io::Error::other("resize"));
+                    }
+                    file.set_len(n)
+                },
+                |file| {
+                    assert_ne!(failure, 1);
+                    if failure == 2 {
+                        return Err(std::io::Error::other("sync"));
+                    }
+                    file.sync_all()
+                },
+            );
+            assert_eq!(
+                sa.config.file.metadata().unwrap().len(),
+                if failure == 1 { 2 * at } else { at }
+            );
+            if failure == 0 {
+                result.unwrap();
+                assert_eq!(sa.tip, at);
+                assert!(!sa.free.contains(&at));
+                assert_eq!(sa.bump_tip().unwrap(), at);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(sa.tip, 2 * at);
+                assert!(sa.free.contains(&at));
+                assert!(sa.next(0).is_err());
+                sa.free.clear();
+                assert!(sa.next(0).is_err());
+            }
+        }
     }
 }
