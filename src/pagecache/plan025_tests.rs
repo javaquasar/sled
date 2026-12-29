@@ -32,6 +32,7 @@ pub(super) enum Op {
     SyncBlobDirectory,
     #[cfg(target_os = "linux")]
     SyncFs,
+    SyncOldBlob { alone: bool },
     SyncExisting,
     WriteLog { lsn: Lsn, offset: u64, len: usize },
     SyncLog,
@@ -68,6 +69,8 @@ struct Media {
     log: Vec<LogWrite>,
     blobs: BTreeMap<Lsn, Blob>,
     fail_blob_write: bool,
+    /// The file with an error of its own.
+    fail_old_blob: Option<PathBuf>,
     /// Fail every blob after this many.
     blob_limit: Option<usize>,
     fail_log_write: bool,
@@ -170,6 +173,15 @@ pub(super) fn fail_syncfs(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn fail_blob_sync(config: &Config, file: &Path) -> io::Result<()> {
+    match watched().get(&config.get_path()) {
+        Some(media) if media.fail_old_blob.as_deref() == Some(file) => {
+            Err(injected())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn file_sync(config: &Config) {
@@ -298,6 +310,7 @@ fn watch(path: &Path, barriers: Barriers) {
         log: vec![],
         blobs: BTreeMap::new(),
         fail_blob_write: false,
+        fail_old_blob: None,
         blob_limit: None,
         fail_log_write: false,
         fail_sync_once: false,
@@ -1296,6 +1309,139 @@ fn plan025_link_between_links_is_covered() {
     }
     with(&link, |media| media.fail_syncfs = false);
     drop(config(&link).open_unlocked().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn plan025_old_kernels_sync_every_file() {
+    use super::durability::is_release_from_5_8;
+
+    for release in &["5.8.0", "5.15.0-91-generic", "6.6.87.2-WSL2", "10.0"] {
+        assert!(is_release_from_5_8(release), "{}", release);
+    }
+    for release in &["", "x", "5", "5.7.19", "4.18.0-513.el8", "3.10"] {
+        assert!(!is_release_from_5_8(release), "{}", release);
+    }
+}
+
+/// Opens the database once and leaves it watched.
+#[cfg(target_os = "linux")]
+fn has_common_barrier(path: &Path) -> bool {
+    watch(path, Barriers::AsWritten);
+    drop(config(path).open_unlocked().unwrap());
+    trace(path).iter().any(|op| matches!(op, Op::SyncFs))
+}
+
+/// Another process may take the error of the common barrier away.
+#[test]
+fn plan025_error_of_one_old_file_stops_opening() {
+    let dir = Dir::new("old-file");
+    let path = dir.join("db");
+    let db = config(&path).open_unlocked().unwrap();
+    for (key, byte) in &[("a", 1), ("b", 2)] {
+        let _ = db.insert(key, large(*byte)).unwrap();
+    }
+    drop(db);
+    let files = blob_files(&path);
+    watch(&path, Barriers::AsWritten);
+    for file in &files {
+        with(&path, |media| media.fail_old_blob = Some(file.clone()));
+        assert!(config(&path).open_unlocked().is_err());
+        assert_eq!(blob_files(&path), files);
+    }
+    assert!(!trace(&path).iter().any(|op| matches!(op, Op::SyncExisting)));
+    with(&path, |media| media.fail_old_blob = None);
+    drop(config(&path).open_unlocked().unwrap());
+    let synced = trace(&path);
+    assert!(synced.iter().any(|op| matches!(op, Op::SyncExisting)));
+}
+
+/// The common barrier covers only one file system.
+#[cfg(target_os = "linux")]
+#[test]
+fn plan025_file_on_another_device_has_its_own_barrier() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = Dir::new("old-file-device");
+    let path = dir.join("db");
+    let db = config(&path).open_unlocked().unwrap();
+    for (key, byte) in &[("a", 1), ("b", 2)] {
+        let _ = db.insert(key, large(*byte)).unwrap();
+    }
+    drop(db);
+    let shared = Path::new("/dev/shm");
+    let device = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).ok();
+    if device(shared).is_none()
+        || device(shared) == device(&path)
+        || !has_common_barrier(&path)
+    {
+        eprintln!("PLAN-025: only one device, not checked");
+        return;
+    }
+    let file = blob_files(&path).remove(0);
+    let moved = shared.join(format!("plan025-blob-{}", std::process::id()));
+    let _ = std::fs::copy(&file, &moved).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&moved, &file).unwrap();
+    with(&path, |media| media.ops.clear());
+    let read = reopen(&path, &["a", "b"]);
+    std::fs::remove_file(&moved).unwrap();
+    assert!(read == Ok(vec![Some(large(1)), Some(large(2))]));
+    let ops = trace(&path);
+    let count = |expected| {
+        ops.iter()
+            .filter(|op| {
+                matches!(op, Op::SyncOldBlob { alone } if *alone == expected)
+            })
+            .count()
+    };
+    // The `testing` profile recovers the database twice.
+    let common = ops.iter().filter(|op| matches!(op, Op::SyncFs)).count();
+    assert!(common >= 1);
+    assert_eq!(count(true), common);
+    assert!(count(false) >= 1);
+}
+
+/// Without the common barrier nothing may be confirmed or removed.
+#[cfg(target_os = "linux")]
+#[test]
+fn plan025_failed_common_barrier_stops_opening() {
+    let dir = Dir::new("common-barrier");
+    let path = dir.join("db");
+    let db = config(&path).open_unlocked().unwrap();
+    for (key, byte) in &[("a", 1), ("b", 2)] {
+        let _ = db.insert(key, large(*byte)).unwrap();
+    }
+    drop(db);
+    let content = || {
+        let read = |file: PathBuf| std::fs::read(file).unwrap();
+        let mut files: Vec<_> =
+            blob_files(&path).into_iter().map(read).collect();
+        files.push(std::fs::read(path.join("db")).unwrap());
+        files
+    };
+    if !has_common_barrier(&path) {
+        eprintln!("PLAN-025: no common barrier here, not checked");
+        return;
+    }
+    let before = content();
+    with(&path, |media| {
+        media.fail_syncfs = true;
+        media.ops.clear();
+    });
+    for _ in 0..2 {
+        assert!(config(&path).open_unlocked().is_err());
+        assert!(content() == before);
+        assert!(!trace(&path).iter().any(|op| matches!(op, Op::SyncExisting)));
+    }
+    with(&path, |media| {
+        media.fail_syncfs = false;
+        media.ops.clear();
+    });
+    assert!(
+        reopen(&path, &["a", "b"])
+            == Ok(vec![Some(large(1)), Some(large(2))])
+    );
 }
 
 /// The walk finds the same directory as the system does.

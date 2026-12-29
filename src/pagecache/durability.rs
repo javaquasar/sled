@@ -269,10 +269,21 @@ pub(crate) fn sync_existing(config: &RunningConfig) -> Result<()> {
         sync_file(&file)?;
     }
     let blobs = path.join("blobs");
+    let mut sync = None;
     for entry in fs::read_dir(&blobs)? {
         let entry = entry?;
-        if is_blob(&entry) {
-            sync_file(&entry.path())?;
+        if !is_blob(&entry) {
+            continue;
+        }
+        if sync.is_none() {
+            sync = Some(BlobSync::start(config, &blobs)?);
+        }
+        if let Some(sync) = &sync {
+            #[cfg(test)]
+            probe::fail_blob_sync(config, &entry.path())?;
+            let _alone = sync.sync(&entry.path())?;
+            #[cfg(test)]
+            probe::record(config, Op::SyncOldBlob { alone: _alone });
         }
     }
     sync_dir(&blobs)?;
@@ -281,6 +292,118 @@ pub(crate) fn sync_existing(config: &RunningConfig) -> Result<()> {
     #[cfg(test)]
     probe::record(config, Op::SyncExisting);
     Ok(())
+}
+
+/// Persists many separate value files.
+///
+/// A disk flush for each of them makes opening slow. Where Linux can be
+/// trusted with it, one barrier covers their file system.
+#[cfg(target_os = "linux")]
+struct BlobSync {
+    /// The device that the common barrier has covered.
+    covered: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl BlobSync {
+    fn start(config: &Config, blobs: &Path) -> io::Result<BlobSync> {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+        let directory = fs::File::open(blobs)?;
+        if !reports_failed_writes() || !is_checked_filesystem(&directory) {
+            return Ok(BlobSync { covered: None });
+        }
+        #[cfg(test)]
+        probe::fail_syncfs(&config.get_path())?;
+        #[cfg(not(test))]
+        let _ = config;
+        // SAFETY: the descriptor stays open for the call.
+        if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(BlobSync { covered: Some(directory.metadata()?.dev()) })
+    }
+
+    /// Returns whether the file needed a barrier of its own.
+    fn sync(&self, path: &Path) -> io::Result<bool> {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+        let file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || Some(metadata.dev()) != self.covered {
+            // A link or a mount may lead to another file system.
+            file.sync_all()?;
+            return Ok(true);
+        }
+        // Another process may have received the error of the common barrier.
+        // The kernel also keeps it for the file. This call waits for writes
+        // and returns that error, but does not flush the disk.
+        // SAFETY: the descriptor stays open for the call.
+        if unsafe {
+            libc::sync_file_range(
+                file.as_raw_fd(),
+                0,
+                0,
+                libc::SYNC_FILE_RANGE_WAIT_BEFORE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct BlobSync;
+
+#[cfg(not(target_os = "linux"))]
+impl BlobSync {
+    #[allow(clippy::unnecessary_wraps)]
+    fn start(_config: &Config, _blobs: &Path) -> io::Result<BlobSync> {
+        Ok(BlobSync)
+    }
+
+    #[allow(clippy::unused_self)]
+    fn sync(&self, path: &Path) -> io::Result<bool> {
+        sync_file(path).map(|()| true)
+    }
+}
+
+/// Before version 5.8 Linux did not report failed writes from `syncfs`.
+#[cfg(target_os = "linux")]
+fn reports_failed_writes() -> bool {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_or(false, |release| is_release_from_5_8(&release))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_release_from_5_8(release: &str) -> bool {
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|number| number.parse::<u32>().ok());
+    match (numbers.next().flatten(), numbers.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (5, 8),
+        _ => false,
+    }
+}
+
+/// Whether this is ext2, ext3, ext4 or Btrfs.
+///
+/// XFS can keep file contents on a realtime device that `syncfs` does not
+/// flush, and the file metadata does not show it.
+#[cfg(target_os = "linux")]
+fn is_checked_filesystem(directory: &fs::File) -> bool {
+    use std::{convert::TryFrom, os::fd::AsRawFd};
+
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor is open and `info` has room for the result.
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: a successful call fills the structure.
+    let kind = unsafe { info.assume_init() }.f_type;
+    matches!(u32::try_from(kind), Ok(0xEF53 | 0x9123_683E))
 }
 
 #[cfg(unix)]
