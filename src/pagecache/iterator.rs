@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io};
 
 use super::{
-    pread_exact_or_eof, read_message, read_segment_header, BasedBuf, DiskPtr,
+    durability::is_torn_write, pread_exact_or_eof, read_message, read_segment_header, BasedBuf, DiskPtr,
     LogKind, LogOffset, LogRead, Lsn, SegmentHeader, SegmentNumber,
     MAX_MSG_HEADER_LEN, SEG_HEADER_LEN,
 };
@@ -15,6 +15,11 @@ pub struct LogIter {
     pub max_lsn: Option<Lsn>,
     pub cur_lsn: Option<Lsn>,
     pub last_stage: bool,
+    /// A read failed for a reason other than a torn write. The records
+    /// after it are unknown, so recovery must stop without changing them.
+    pub read_error: Option<Error>,
+    /// Records whose separate file no longer exists.
+    pub missing_blobs: Vec<(LogKind, PageId, Lsn, DiskPtr)>,
 }
 
 impl Iterator for LogIter {
@@ -153,16 +158,30 @@ impl Iterator for LogIter {
 
                     continue;
                 }
-                Ok(LogRead::DanglingBlob(_, blob_ptr, inline_len)) => {
+                Ok(LogRead::DanglingBlob(header, blob_ptr, inline_len)) => {
                     debug!(
                         "encountered dangling blob \
                          pointer at lsn {} ptr {}",
                         lsn, blob_ptr
                     );
+                    self.missing_blobs.push((
+                        LogKind::from(header.kind),
+                        header.pid,
+                        lsn,
+                        DiskPtr::Blob(lid, blob_ptr),
+                    ));
                     self.cur_lsn = Some(lsn + Lsn::from(inline_len));
                     continue;
                 }
                 Err(e) => {
+                    let e = self.failed_read(e);
+                    #[cfg(test)]
+                    super::plan025_tests::record(&self.config,
+                        super::plan025_tests::Op::IteratorError {
+                            lsn,
+                            last_stage: self.last_stage,
+                            error: e.to_string(),
+                        });
                     debug!(
                         "failed to read log message at lid {} \
                          with expected lsn {} during iteration: {}",
@@ -176,6 +195,14 @@ impl Iterator for LogIter {
 }
 
 impl LogIter {
+    /// Remember a failure that a torn write does not explain.
+    fn failed_read(&mut self, error: Error) -> Error {
+        if !is_torn_write(&error) {
+            self.read_error = Some(error.clone());
+        }
+        error
+    }
+
     /// read a segment of log messages. Only call after
     /// pausing segment rewriting on the segment accountant!
     fn read_segment(&mut self) -> Result<()> {
@@ -219,7 +246,10 @@ impl LogIter {
             lsn + self.config.segment_size as Lsn >= self.cur_lsn.unwrap_or(0)
         );
         let f = &self.config.file;
-        let segment_header = read_segment_header(f, offset)?;
+        let segment_header = match read_segment_header(f, offset) {
+            Ok(segment_header) => segment_header,
+            Err(e) => return Err(self.failed_read(e)),
+        };
         if offset % self.config.segment_size as LogOffset != 0 {
             debug!("segment offset not divisible by segment length");
             return Err(Error::corruption(None));
@@ -249,7 +279,10 @@ impl LogIter {
         trace!("read segment header {:?}", segment_header);
 
         let mut buf = vec![0; self.config.segment_size];
-        let size = pread_exact_or_eof(f, &mut buf, offset)?;
+        let size = match pread_exact_or_eof(f, &mut buf, offset) {
+            Ok(size) => size,
+            Err(e) => return Err(self.failed_read(e.into())),
+        };
 
         trace!("setting stored segment buffer length to {} after read", size);
         buf.truncate(size);
@@ -289,10 +322,14 @@ fn scan_segment_headers_and_tail(
         idx: u64,
         min: Lsn,
         config: &RunningConfig,
-    ) -> Option<(LogOffset, SegmentHeader)> {
+    ) -> Result<Option<(LogOffset, SegmentHeader)>> {
         let segment_len = u64::try_from(config.segment_size).unwrap();
         let base_lid = idx * segment_len;
-        let segment = read_segment_header(&config.file, base_lid).ok()?;
+        let segment = match read_segment_header(&config.file, base_lid) {
+            Ok(segment) => segment,
+            Err(e) if is_torn_write(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         trace!(
             "SA scanned header at lid {} during startup: {:?}",
             base_lid,
@@ -300,7 +337,7 @@ fn scan_segment_headers_and_tail(
         );
         if segment.ok && segment.lsn >= min {
             assert_ne!(segment.lsn, Lsn::max_value());
-            Some((base_lid, segment))
+            Ok(Some((base_lid, segment)))
         } else {
             trace!(
                 "not using segment at lid {}, ok: {} lsn: {} min lsn: {}",
@@ -309,7 +346,7 @@ fn scan_segment_headers_and_tail(
                 segment.lsn,
                 min
             );
-            None
+            Ok(None)
         }
     };
 
@@ -352,7 +389,7 @@ fn scan_segment_headers_and_tail(
     let mut headers: Vec<(LogOffset, SegmentHeader)> = vec![];
     for promise in header_promises {
         let read_attempt =
-            promise.wait().expect("thread pool should not crash");
+            promise.wait().expect("thread pool should not crash")?;
 
         if let Some(completed_result) = read_attempt {
             headers.push(completed_result);
@@ -446,10 +483,15 @@ fn check_contiguity_in_unstable_tail(
         max_lsn: missing_item_in_tail,
         cur_lsn: None,
         last_stage: false,
+        read_error: None,
+        missing_blobs: vec![],
     };
 
     // run the iterator to completion
     while let Some(_) = iter.next() {}
+    if let Some(error) = iter.read_error {
+        return Err(error);
+    }
 
     // `cur_lsn` is set to the beginning
     // of the next message
@@ -513,5 +555,7 @@ pub fn raw_segment_iter_from(
         segment_base: None,
         segments,
         last_stage: true,
+        read_error: None,
+        missing_blobs: vec![],
     })
 }

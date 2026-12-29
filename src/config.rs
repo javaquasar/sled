@@ -9,7 +9,10 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 
-use crate::pagecache::{arr_to_u32, u32_to_arr, Lsn};
+use crate::pagecache::{
+    arr_to_u32, check_log_exists, create_dirs, sync_dir, u32_to_arr, LogSync,
+    Lsn,
+};
 use crate::*;
 
 const DEFAULT_PATH: &str = "default.sled";
@@ -259,7 +262,7 @@ impl Inner {
         self.get_path().join("blobs").join(format!("{}", id))
     }
 
-    fn db_path(&self) -> PathBuf {
+    pub(crate) fn db_path(&self) -> PathBuf {
         self.get_path().join("db")
     }
 
@@ -349,7 +352,11 @@ impl Config {
         let file = config.open_file()?;
 
         // seal config in a Config
-        let config = RunningConfig { inner: config, file: Arc::new(file) };
+        let config = RunningConfig {
+            inner: config,
+            file: Arc::new(file),
+            log_sync: Arc::default(),
+        };
 
         Db::start_inner(config)
     }
@@ -439,7 +446,11 @@ impl Config {
         });
 
         // seal config in a Config
-        RunningConfig { inner: self, file: Arc::new(file) }
+        RunningConfig {
+            inner: self,
+            file: Arc::new(file),
+            log_sync: Arc::default(),
+        }
     }
 
     fn gen_temp_path() -> PathBuf {
@@ -553,14 +564,26 @@ impl Config {
         Ok(())
     }
 
-    fn open_file(&self) -> Result<File> {
-        let blob_dir: PathBuf = self.get_path().join("blobs");
-
-        if !blob_dir.exists() {
-            fs::create_dir_all(blob_dir)?;
+    fn open_file(&mut self) -> Result<File> {
+        // Dropping a copy of temporary settings would remove the files.
+        if !self.temporary {
+            let mut path = self.get_path();
+            if path.is_relative() {
+                // A later change of the working directory must not lead this
+                // database to the files of another one.
+                path = std::path::absolute(std::env::current_dir()?.join(path))?;
+            }
+            let inner = Arc::make_mut(&mut self.0);
+            inner.path = path;
+            // Opening another database must not clear the error of this one.
+            inner.global_error = Arc::default();
         }
-
-        self.verify_config()?;
+        let path = create_dirs(&self.get_path(), self.temporary)?;
+        if !self.temporary {
+            // A link switched to another database must not mix their files.
+            Arc::make_mut(&mut self.0).path = path;
+        }
+        check_log_exists(self)?;
 
         // open the data file
         let mut options = fs::OpenOptions::new();
@@ -573,7 +596,11 @@ impl Config {
             options.create_new(true);
         }
 
-        self.try_lock(options.open(&self.db_path())?)
+        let file = self.try_lock(options.open(&self.db_path())?)?;
+
+        // Only the owner of the lock may look at the settings and write them.
+        self.verify_config(file.metadata()?.len() == 0)?;
+        Ok(file)
     }
 
     fn try_lock(&self, file: File) -> Result<File> {
@@ -610,7 +637,7 @@ impl Config {
         Ok(file)
     }
 
-    fn verify_config(&self) -> Result<()> {
+    fn verify_config(&self, database_is_empty: bool) -> Result<()> {
         match self.read_config() {
             Ok(Some(old)) => {
                 supported!(
@@ -648,7 +675,12 @@ impl Config {
                 );
                 Ok(())
             }
-            Ok(None) => self.write_config(),
+            Ok(None) if database_is_empty => self.write_config(),
+            Ok(None) => {
+                // New settings might not match the existing log.
+                error!("the settings of a non-empty database are missing");
+                Err(Error::corruption(None))
+            }
             Err(e) => Err(e),
         }
     }
@@ -668,15 +700,28 @@ impl Config {
         let crc: u32 = crc32(&*bytes);
         let crc_arr = u32_to_arr(crc);
 
+        // Settings appear under their name only when they are complete.
         let path = self.config_path();
+        let draft = self.get_path().join("conf.generating");
 
-        let mut f =
-            fs::OpenOptions::new().write(true).create(true).open(path)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&draft)?;
 
         io_fail!(self, "write_config bytes");
         f.write_all(&*bytes)?;
         io_fail!(self, "write_config crc");
         f.write_all(&crc_arr)?;
+        if !self.temporary {
+            f.sync_all()?;
+        }
+        drop(f);
+        fs::rename(&draft, &path)?;
+        if !self.temporary {
+            sync_dir(&self.get_path())?;
+        }
         io_fail!(self, "write_config post");
         Ok(())
     }
@@ -714,11 +759,8 @@ impl Config {
         let crc_actual = crc32(&*buf);
 
         if crc_expected != crc_actual {
-            warn!(
-                "crc for settings file {:?} failed! \
-                 can't verify that config is safe",
-                path
-            );
+            error!("the settings file {:?} is damaged", path);
+            return Err(Error::corruption(None));
         }
 
         StorageParameters::deserialize(&buf).map(Some)
@@ -785,6 +827,7 @@ impl Config {
 pub struct RunningConfig {
     inner: Config,
     pub(crate) file: Arc<File>,
+    pub(crate) log_sync: Arc<LogSync>,
 }
 
 #[allow(unsafe_code)]
@@ -821,38 +864,29 @@ impl RunningConfig {
     // returns the snapshot file paths for this system
     #[doc(hidden)]
     pub fn get_snapshot_files(&self) -> io::Result<Vec<PathBuf>> {
-        let path = self.get_path().join("snap.");
-
-        let absolute_path: PathBuf = if Path::new(&path).is_absolute() {
-            path
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-
-        let filter = |dir_entry: io::Result<fs::DirEntry>| {
-            if let Ok(de) = dir_entry {
-                let path_buf = de.path();
-                let path = path_buf.as_path();
-                let path_str = &*path.to_string_lossy();
-                if path_str.starts_with(&*absolute_path.to_string_lossy())
-                    && !path_str.ends_with(".in___motion")
-                {
-                    Some(path.to_path_buf())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        let snap_dir = Path::new(&absolute_path).parent().unwrap();
-
-        if !snap_dir.exists() {
-            fs::create_dir_all(snap_dir)?;
+        let path = self.get_path();
+        if !path.exists() {
+            fs::create_dir_all(&path)?;
         }
 
-        Ok(snap_dir.read_dir()?.filter_map(filter).collect())
+        // Exact names only. Unfinished files and files of someone else
+        // must be neither read nor removed.
+        let mut files = vec![];
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            let is_snapshot = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("snap."))
+                .map_or(false, |lsn| {
+                    lsn.len() == 16
+                        && lsn.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            if is_snapshot {
+                files.push(entry.path());
+            }
+        }
+        Ok(files)
     }
 }
 

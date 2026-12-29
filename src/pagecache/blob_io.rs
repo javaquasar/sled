@@ -1,7 +1,23 @@
 use crate::pagecache::*;
 use crate::*;
+#[cfg(test)]
+use super::plan025_tests::{self as probe, Op};
 
 pub(crate) fn read_blob(
+    blob_ptr: Lsn,
+    config: &Config,
+) -> Result<(MessageKind, Vec<u8>)> {
+    // Name the file, so that nobody takes its damage for a torn log.
+    read_blob_file(blob_ptr, config).map_err(|error| {
+        if durability::is_torn_write(&error) {
+            Error::corruption(Some(DiskPtr::Blob(0, blob_ptr)))
+        } else {
+            error
+        }
+    })
+}
+
+fn read_blob_file(
     blob_ptr: Lsn,
     config: &Config,
 ) -> Result<(MessageKind, Vec<u8>)> {
@@ -16,7 +32,13 @@ pub(crate) fn read_blob(
 
     let mut crc_expected_bytes = [0_u8; size_of::<u32>()];
 
-    if let Err(e) = f.read_exact(&mut crc_expected_bytes) {
+    #[cfg(test)]
+    let crc_read = probe::read_blob(config, blob_ptr, || {
+        f.read_exact(&mut crc_expected_bytes)
+    });
+    #[cfg(not(test))]
+    let crc_read = f.read_exact(&mut crc_expected_bytes);
+    if let Err(e) = crc_read {
         debug!(
             "failed to read the initial CRC bytes in the blob at {}: {:?}",
             blob_ptr, e,
@@ -71,6 +93,8 @@ pub(crate) fn write_blob<T: Serialize>(
     let path = config.blob_path(id);
     let mut f =
         std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    #[cfg(test)]
+    probe::record(config, Op::CreateBlob(id));
 
     let kind_buf = &[kind.into()];
 
@@ -86,16 +110,35 @@ pub(crate) fn write_blob<T: Serialize>(
     let crc = u32_to_arr(hasher.finalize());
 
     io_fail!(config, "write_blob write crc");
+    #[cfg(test)]
+    probe::write_blob(config, id, &crc, || f.write_all(&crc))?;
+    #[cfg(not(test))]
     f.write_all(&crc)?;
     io_fail!(config, "write_blob write kind_byte");
+    #[cfg(test)]
+    probe::write_blob(config, id, kind_buf, || f.write_all(kind_buf))?;
+    #[cfg(not(test))]
     f.write_all(kind_buf)?;
     io_fail!(config, "write_blob write buf");
-    f.write_all(&data)
-        .map(|r| {
-            trace!("successfully wrote blob at {:?}", path);
-            r
-        })
-        .map_err(|e| e.into())
+    #[cfg(test)]
+    let write = probe::write_blob(config, id, &data, || f.write_all(&data));
+    #[cfg(not(test))]
+    let write = f.write_all(&data);
+    write?;
+
+    // The log will point to this file. Its contents and its name must be
+    // durable first, otherwise a power cut leaves a pointer to nothing.
+    if !config.temporary {
+        io_fail!(config, "write_blob sync");
+        f.sync_all()?;
+        #[cfg(test)]
+        probe::blob_sync(config, id);
+        durability::sync_blob_dir(config)?;
+        #[cfg(all(test, unix))]
+        probe::blob_directory_sync(config);
+    }
+    trace!("successfully wrote blob at {:?}", path);
+    Ok(())
 }
 
 pub(crate) fn gc_blobs(config: &Config, stable_lsn: Lsn) -> Result<()> {
@@ -109,19 +152,18 @@ pub(crate) fn gc_blobs(config: &Config, stable_lsn: Lsn) -> Result<()> {
     let mut to_remove = vec![];
     for blob in blobs {
         let path = blob?.path();
-        let lsn_str = path.file_name().unwrap().to_str().unwrap();
-        let lsn_res: std::result::Result<Lsn, _> = lsn_str.parse();
-
-        if let Err(e) = lsn_res {
+        let lsn = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<Lsn>().ok());
+        let Some(lsn) = lsn else {
             warn!(
                 "blobs directory contains \
-                 unparsable path ({:?}): {}",
-                path, e
+                 unparsable path ({:?})",
+                path
             );
             continue;
-        }
-
-        let lsn = lsn_res.unwrap();
+        };
 
         if lsn >= stable_lsn {
             to_remove.push(path);
@@ -137,8 +179,14 @@ pub(crate) fn gc_blobs(config: &Config, stable_lsn: Lsn) -> Result<()> {
         );
     }
 
+    let removed = !to_remove.is_empty();
     for path in to_remove {
         std::fs::remove_file(&path)?;
+        #[cfg(test)]
+        probe::record(config, Op::RecoveryUnlink(path));
+    }
+    if removed && !config.temporary {
+        durability::sync_blob_dir(config)?;
     }
 
     Ok(())

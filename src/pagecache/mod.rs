@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 pub mod constants;
+mod durability;
 pub mod logger;
 
 mod blob_io;
@@ -17,6 +18,8 @@ mod parallel_io_polyfill;
 mod parallel_io_unix;
 #[cfg(all(windows, not(miri)))]
 mod parallel_io_windows;
+#[cfg(test)]
+mod plan025_tests;
 mod reservation;
 mod segment;
 mod snapshot;
@@ -48,6 +51,7 @@ use self::{
 };
 
 pub(crate) use self::{
+    durability::{check_log_exists, create_dirs, sync_dir, LogSync},
     logger::{
         read_message, read_segment_header, MessageHeader, SegmentHeader,
         SegmentNumber,
@@ -430,6 +434,22 @@ impl<'a> RecoveryGuard<'a> {
         let max_reserved =
             self.batch_res.log.iobufs.max_reserved_lsn.load(Acquire);
         self.batch_res.mark_writebatch(max_reserved).map(|_| ())
+    }
+
+    /// Give up a batch after `error` and return the error.
+    ///
+    /// Dropping the guard cancels the record that ties the batch together.
+    /// If any part of it is already in the log, a later flush would keep
+    /// that part alone, so the log must not accept anything more.
+    pub(crate) fn abandon(self, error: Error) -> Error {
+        let log = self.batch_res.log;
+        let own_end = self.batch_res.lsn
+            + self.batch_res.reservation_len() as Lsn
+            - 1;
+        if log.iobufs.max_reserved_lsn.load(Acquire) > own_end {
+            log.fail(error.clone());
+        }
+        error
     }
 }
 

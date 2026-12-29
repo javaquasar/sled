@@ -134,8 +134,10 @@ fn run(
                 && before.elapsed() < flush_every / 2
         } {}
 
-        if let Err(e) = pagecache.config.file.sync_all() {
+        if let Err(e) = pagecache.config.sync_log() {
             error!("failed to fsync from periodic flush thread: {}", e);
+            // Wake those who wait for data that will never be durable.
+            pagecache.log.fail(e);
         }
 
         let sleep_duration = flush_every

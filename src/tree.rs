@@ -388,8 +388,10 @@ impl Tree {
         trace!("applying batch {:?}", batch);
         for (k, v_opt) in batch.writes {
             loop {
-                if self.insert_inner(&k, v_opt.clone(), guard)?.is_ok() {
-                    break;
+                match self.insert_inner(&k, v_opt.clone(), guard) {
+                    Ok(Ok(_)) => break,
+                    Ok(Err(_)) => {}
+                    Err(error) => return Err(peg.abandon(error)),
                 }
             }
         }

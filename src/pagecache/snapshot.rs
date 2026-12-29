@@ -4,7 +4,7 @@ use zstd::bulk::{compress, decompress};
 use crate::*;
 
 use super::{
-    arr_to_u32, gc_blobs, pwrite_all, raw_segment_iter_from, u32_to_arr,
+    arr_to_u32, durability, gc_blobs, pwrite_all, raw_segment_iter_from, u32_to_arr,
     u64_to_arr, BasedBuf, DiskPtr, LogIter, LogKind, LogOffset, Lsn,
     MessageKind,
 };
@@ -208,6 +208,51 @@ impl Snapshot {
     }
 }
 
+/// Refuse a state that needs a separate file which is gone.
+///
+/// A record may point to a removed file only if a later record of the same
+/// page replaced it. Otherwise an acknowledged value would vanish silently.
+fn verify_blobs(
+    snapshot: &Snapshot,
+    missing: &[(LogKind, PageId, Lsn, DiskPtr)],
+    config: &RunningConfig,
+) -> Result<()> {
+    for (kind, pid, lsn, ptr) in missing {
+        if *lsn < snapshot.stable_lsn.unwrap_or(-1) {
+            continue;
+        }
+        let replaced = match snapshot.pt.get(usize::try_from(*pid).unwrap()) {
+            Some(PageState::Present { base, .. }) => base.0 > *lsn,
+            Some(PageState::Free(free_lsn, _)) => free_lsn > lsn,
+            // An update without its page is skipped, inline or not.
+            Some(PageState::Uninitialized) | None => *kind == LogKind::Link,
+        };
+        if !replaced {
+            error!("the file of page {} at {} is missing", pid, ptr);
+            return Err(Error::corruption(Some(*ptr)));
+        }
+    }
+    for page in &snapshot.pt {
+        if let PageState::Present { base, frags } = page {
+            for (_, ptr, _) in std::iter::once(base).chain(frags) {
+                if !ptr.is_blob() {
+                    continue;
+                }
+                match std::fs::metadata(config.blob_path(ptr.blob().1)) {
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        error!("the file of a page at {} is missing", ptr);
+                        return Err(Error::corruption(Some(*ptr)));
+                    }
+                    other => {
+                        let _ = other?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn advance_snapshot(
     mut iter: LogIter,
     mut snapshot: Snapshot,
@@ -246,6 +291,13 @@ fn advance_snapshot(
 
         snapshot.apply(log_kind, pid, lsn, ptr, sz)?;
     }
+
+    // Stop before anything below zeroes or removes records we could not read.
+    if let Some(error) = iter.read_error.take() {
+        error!("recovery stopped by a failed read: {}", error);
+        return Err(error);
+    }
+    verify_blobs(&snapshot, &iter.missing_blobs, config)?;
 
     // `snapshot.tip_lid` can be set based on 4 possibilities for the tip of the
     // log:
@@ -302,10 +354,19 @@ fn advance_snapshot(
             return Err(Error::corruption(None));
         }
 
-        let (stable_lsn, active_segment) = if segment_progress
-            + MAX_MSG_HEADER_LEN as Lsn
-            >= config.segment_size as Lsn
-        {
+        let segment_is_full = segment_progress + MAX_MSG_HEADER_LEN as Lsn
+            >= config.segment_size as Lsn;
+
+        // Check this before the tail is cleared below.
+        if !segment_is_full && iterated_lsn < snapshot.stable_lsn.unwrap_or(0) {
+            error!(
+                "the log ends at {}, before the end of the snapshot {:?}",
+                iterated_lsn, snapshot.stable_lsn,
+            );
+            return Err(Error::corruption(None));
+        }
+
+        let (stable_lsn, active_segment) = if segment_is_full {
             let bumped =
                 config.normalize(iterated_lsn) + config.segment_size as Lsn;
             trace!("bumping snapshot.stable_lsn to {}", bumped);
@@ -333,7 +394,12 @@ fn advance_snapshot(
                     shred_base + shred_len as LogOffset
                 );
                 pwrite_all(&config.file, &shred_zone, shred_base)?;
-                config.file.sync_all()?;
+                #[cfg(test)]
+                super::plan025_tests::record(config,
+                    super::plan025_tests::Op::RecoveryZero {
+                        offset: shred_base, len: shred_len,
+                    });
+                config.sync_log()?;
             }
             (iterated_lsn, iter.segment_base.map(|bb| bb.offset))
         };
@@ -421,14 +487,26 @@ fn advance_snapshot(
             &*vec![MessageKind::Corrupted.into(); config.segment_size],
             *to_zero,
         )?;
+        #[cfg(test)]
+        super::plan025_tests::record(config,
+            super::plan025_tests::Op::RecoveryZero {
+                offset: *to_zero, len: config.segment_size,
+            });
         if !config.temporary {
-            config.file.sync_all()?;
+            config.sync_log()?;
         }
     }
 
     // remove all blob files larger than our stable offset
     if let Some(stable_lsn) = snapshot.stable_lsn {
         gc_blobs(config, stable_lsn)?;
+    } else if !config.temporary
+        && config.file.metadata()?.len() < SEG_HEADER_LEN as u64
+    {
+        // With neither a snapshot nor a complete segment header, no record
+        // can point to these files. The first reservation can reuse an
+        // abandoned LSN.
+        gc_blobs(config, 0)?;
     }
 
     #[cfg(feature = "event_log")]
@@ -440,6 +518,8 @@ fn advance_snapshot(
 /// Read a `Snapshot` or generate a default, then advance it to
 /// the tip of the data file, if present.
 pub fn read_snapshot_or_default(config: &RunningConfig) -> Result<Snapshot> {
+    durability::sync_existing(config)?;
+
     // NB we want to error out if the read snapshot was corrupted.
     // We only use a default Snapshot when there is no snapshot found.
     let last_snap = read_snapshot(config)?.unwrap_or_else(Snapshot::default);
@@ -464,6 +544,9 @@ fn read_snapshot(config: &RunningConfig) -> Result<Option<Snapshot>> {
 
     candidates.sort();
     let path = candidates.pop().unwrap();
+    #[cfg(test)]
+    super::plan025_tests::record(config,
+        super::plan025_tests::Op::SnapshotSelected(path.clone()));
 
     let mut f = std::fs::OpenOptions::new().read(true).open(&path)?;
 
@@ -543,7 +626,12 @@ fn write_snapshot(config: &RunningConfig, snapshot: &Snapshot) -> Result<()> {
     let parent = path_1.parent().unwrap();
     std::fs::create_dir_all(parent)?;
     let mut f =
-        std::fs::OpenOptions::new().write(true).create(true).open(&path_1)?;
+        // Drop the rest of an unfinished attempt with the same name.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path_1)?;
 
     // write the snapshot bytes, followed by a crc64 checksum at the end
     io_fail!(config, "snap write");
@@ -559,6 +647,10 @@ fn write_snapshot(config: &RunningConfig, snapshot: &Snapshot) -> Result<()> {
 
     io_fail!(config, "snap write mv");
     std::fs::rename(&path_1, &path_2)?;
+    if !config.temporary {
+        // The old snapshot is removed below, so the new name comes first.
+        durability::sync_dir(parent)?;
+    }
     io_fail!(config, "snap write mv post");
 
     trace!("renamed snapshot to {}", path_2.to_string_lossy());
@@ -580,6 +672,9 @@ fn write_snapshot(config: &RunningConfig, snapshot: &Snapshot) -> Result<()> {
                 );
             }
         }
+    }
+    if !config.temporary {
+        durability::sync_dir(parent)?;
     }
     Ok(())
 }

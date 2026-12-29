@@ -5,6 +5,8 @@ use std::{
 };
 
 use crate::{pagecache::*, *};
+#[cfg(test)]
+use super::plan025_tests::{self as probe, Op};
 
 macro_rules! io_fail {
     ($self:expr, $e:expr) => {
@@ -315,8 +317,6 @@ pub(crate) struct IoBufs {
     pub segment_cleaner: SegmentCleaner,
     deferred_segment_ops: stack::Stack<SegmentOp>,
     #[cfg(feature = "io_uring")]
-    pub submission_mutex: Mutex<()>,
-    #[cfg(feature = "io_uring")]
     pub io_uring: rio::Rio,
 }
 
@@ -418,8 +418,6 @@ impl IoBufs {
             segment_cleaner,
             deferred_segment_ops: stack::Stack::default(),
             #[cfg(feature = "io_uring")]
-            submission_mutex: Mutex::new(()),
-            #[cfg(feature = "io_uring")]
             io_uring: rio::new()?,
         })
     }
@@ -509,6 +507,8 @@ impl IoBufs {
             config: self.config.clone(),
             max_lsn: Some(self.stable()),
             cur_lsn: None,
+            read_error: None,
+            missing_blobs: vec![],
             segment_base: None,
             segments,
             last_stage: false,
@@ -567,6 +567,9 @@ impl IoBufs {
     // Write an IO buffer's data to stable storage and set up the
     // next IO buffer for writing.
     pub(crate) fn write_to_log(&self, iobuf: &IoBuf) -> Result<()> {
+        // After a failure a buffer may hold a record that was never
+        // finished, so nothing more goes to the log until a reopen.
+        self.config.global_error()?;
         let _measure = Measure::new(&M.write_to_log);
         let header = iobuf.get_header();
         let log_offset = iobuf.offset;
@@ -679,6 +682,8 @@ impl IoBufs {
         let stored_max_stable_lsn = iobuf.stored_max_stable_lsn;
 
         io_fail!(self, "buffer write");
+        #[cfg(test)]
+        probe::fail_write(&self.config)?;
         #[cfg(feature = "io_uring")]
         {
             let mut wrote = 0;
@@ -686,75 +691,42 @@ impl IoBufs {
                 let to_write = &data[wrote..];
                 let offset = log_offset + wrote as u64;
 
-                // we take out this mutex to guarantee
-                // that our `Link` write operation below
-                // is serialized with the following sync.
-                // we don't put the `Rio` instance into
-                // the `Mutex` because we want to drop the
-                // `Mutex` right after beginning the async
-                // submission.
-                let link_mu = self.submission_mutex.lock();
-
-                // using the `Link` ordering, we specify
-                // that `io_uring` should not begin
-                // the following `sync_file_range`
-                // until the previous write is
-                // complete.
-                let wrote_completion = self.io_uring.write_at_ordered(
-                    &*self.config.file,
-                    &to_write,
+                let count = self
+                    .io_uring
+                    .write_at(&*self.config.file, &to_write, offset)
+                    .wait()?;
+                if count == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "the log write made no progress",
+                    )
+                    .into());
+                }
+                #[cfg(test)]
+                probe::log_write(
+                    &self.config,
+                    base_lsn + wrote as Lsn,
                     offset,
-                    rio::Ordering::Link,
+                    &to_write[..count],
                 );
-
-                let sync_completion = self.io_uring.sync_file_range(
-                    &*self.config.file,
-                    offset,
-                    to_write.len(),
-                );
-
-                sync_completion.wait()?;
-
-                // TODO we want to move this above the previous `wait`
-                // but there seems to be an issue in `rio` that is
-                // triggered when multiple threads are submitting
-                // events while events from other threads are in play.
-                drop(link_mu);
-
-                wrote += wrote_completion.wait()?;
+                wrote += count;
             }
         }
         #[cfg(not(feature = "io_uring"))]
         {
             let f = &self.config.file;
+            #[cfg(test)]
+            probe::write_log(&self.config, base_lsn, log_offset, data, || {
+                pwrite_all(f, data, log_offset)
+            })?;
+            #[cfg(not(test))]
             pwrite_all(f, data, log_offset)?;
-            if !self.config.temporary {
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::io::AsRawFd;
-                    let ret = unsafe {
-                        libc::sync_file_range(
-                            f.as_raw_fd(),
-                            i64::try_from(log_offset).unwrap(),
-                            i64::try_from(total_len).unwrap(),
-                            libc::SYNC_FILE_RANGE_WAIT_BEFORE
-                                | libc::SYNC_FILE_RANGE_WRITE
-                                | libc::SYNC_FILE_RANGE_WAIT_AFTER,
-                        )
-                    };
-                    if ret < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if let Some(libc::ENOSYS) = err.raw_os_error() {
-                            f.sync_all()?;
-                        } else {
-                            return Err(err.into());
-                        }
-                    }
-                }
-
-                #[cfg(not(target_os = "linux"))]
-                f.sync_all()?;
-            }
+        }
+        // A full barrier. `sync_file_range` does not persist the file size
+        // or the block map, and does not flush the cache of the disk.
+        if !self.config.temporary {
+            io_fail!(self, "buffer write sync");
+            self.config.sync_log()?;
         }
         io_fail!(self, "buffer write post");
 
@@ -776,7 +748,7 @@ impl IoBufs {
                 maxed,
                 complete_len
             );
-            self.mark_interval(base_lsn, complete_len);
+            self.mark_interval(base_lsn, complete_len)?;
         }
 
         M.written_bytes.measure(total_len as u64);
@@ -807,7 +779,7 @@ impl IoBufs {
     // above an offset that corresponds to a buffer that hasn't actually
     // been written yet! It's OK to use a mutex here because it is pretty
     // fast, compared to the other operations on shared state.
-    fn mark_interval(&self, whence: Lsn, len: usize) {
+    fn mark_interval(&self, whence: Lsn, len: usize) -> Result<()> {
         debug!("mark_interval({}, {})", whence, len);
         assert!(
             len > 0,
@@ -815,6 +787,10 @@ impl IoBufs {
             whence
         );
         let mut intervals = self.intervals.lock();
+
+        // Nothing becomes stable after a visible error, unless its own
+        // barrier had already succeeded when a later one failed.
+        self.config.global_error()?;
 
         let interval = (whence, whence + len as Lsn - 1);
 
@@ -839,6 +815,7 @@ impl IoBufs {
             drop(intervals);
         }
         let _notified = self.interval_updated.notify_all();
+        Ok(())
     }
 
     pub(in crate::pagecache) fn current_iobuf(&self) -> Arc<IoBuf> {
@@ -903,6 +880,9 @@ pub(in crate::pagecache) fn make_stable_inner(
     partial_durability: bool,
 ) -> Result<usize> {
     let _measure = Measure::new(&M.make_stable);
+
+    // Report an earlier failure even if there is nothing left to write.
+    iobufs.config.global_error()?;
 
     // NB before we write the 0th byte of the file, stable  is -1
     let first_stable = iobufs.stable();
@@ -971,6 +951,11 @@ pub(in crate::pagecache) fn make_stable_inner(
 
         if stable < lsn {
             trace!("waiting on cond var for make_stable({})", lsn);
+            #[cfg(test)]
+            probe::record(&iobufs.config, Op::Wait {
+                thread: std::thread::current().name().unwrap_or("").to_owned(),
+                lsn,
+            });
 
             if cfg!(feature = "event_log") {
                 let timeout = iobufs
@@ -1017,9 +1002,10 @@ pub(in crate::pagecache) fn flush(iobufs: &Arc<IoBufs>) -> Result<usize> {
 // A sealed buffer cannot be resubmitted by the next flush. Publish a
 // terminal error even if the worker never started, then wake waiters that
 // check the error under the intervals mutex.
-fn fail_sealed(io: &IoBufs, error: Error) {
+pub(super) fn fail_sealed(io: &IoBufs, error: Error) {
+    let intervals = io.intervals.lock();
     io.config.set_global_error(error);
-    drop(io.intervals.lock());
+    drop(intervals);
     let _notified = io.interval_updated.notify_all();
 }
 

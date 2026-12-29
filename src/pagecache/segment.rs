@@ -630,14 +630,21 @@ impl SegmentAccountant {
             }
         }
 
-        for segment_base in to_free {
-            self.free_segment(segment_base)?;
+        // Clear first. Freeing may cut the file, and a later write would
+        // extend it again.
+        for segment_base in &to_free {
             io_fail!(self.config, "zero garbage segment SA");
             pwrite_all(
                 &self.config.file,
                 &*vec![MessageKind::Corrupted.into(); self.config.segment_size],
-                segment_base,
+                *segment_base,
             )?;
+        }
+        if !to_free.is_empty() && !self.config.temporary {
+            self.config.sync_log()?;
+        }
+        for segment_base in to_free {
+            self.free_segment(segment_base)?;
         }
 
         for (idx, segment_lsn) in maybe_clean {
@@ -1059,10 +1066,11 @@ impl SegmentAccountant {
     // Never wait for work on the log writer pool under the accountant
     // lock. Both operations must succeed before we can reuse the tail.
     fn truncate(&mut self, at: LogOffset) -> Result<()> {
+        let config = self.config.clone();
         self.truncate_with(
             at,
             |file, len| file.set_len(len),
-            |file| file.sync_all(),
+            |_| config.sync_log().map_err(std::io::Error::from),
         )
     }
 

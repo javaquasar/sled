@@ -404,7 +404,9 @@ impl TransactionalTrees {
     fn commit(&self, guard: &Guard) -> Result<()> {
         let peg = self.inner[0].tree.context.pin_log(guard)?;
         for tree in &self.inner {
-            tree.commit()?;
+            if let Err(error) = tree.commit() {
+                return Err(peg.abandon(error));
+            }
         }
 
         // when the peg drops, it ensures all updates

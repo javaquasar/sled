@@ -10,6 +10,8 @@ use super::{
 };
 
 use crate::*;
+#[cfg(test)]
+use super::plan025_tests::{self as probe, Op};
 
 /// A sequential store which allows users to create
 /// reservations placed at known log offsets, used
@@ -361,12 +363,28 @@ impl Log {
             let blob_id =
                 if over_blob_threshold { Some(reservation_lsn) } else { None };
 
+            #[cfg(test)]
+            probe::record(&self.config, Op::Reserve {
+                kind,
+                lsn: reservation_lsn,
+                offset: reservation_lid,
+                len: inline_buf_len,
+                writers: header::n_writers(claimed),
+            });
             self.iobufs.encapsulate(
                 item,
                 message_header,
                 destination,
                 blob_id,
-            )?;
+            )
+            .map_err(|error| {
+                // The space is claimed but holds no valid record. Publish
+                // the error first, so the buffer is never written, then
+                // leave it, so nobody waits for this writer.
+                iobuf::fail_sealed(&self.iobufs, error.clone());
+                let _refused = self.exit_reservation(&iobuf);
+                error
+            })?;
 
             M.log_reservation_success();
 
@@ -442,6 +460,14 @@ impl Log {
     }
 }
 
+impl Log {
+    /// Refuse every further write and wake those who wait for one. Only a
+    /// reopen clears the error, after recovery has checked the log.
+    pub(crate) fn fail(&self, error: Error) {
+        iobuf::fail_sealed(&self.iobufs, error);
+    }
+}
+
 impl Drop for Log {
     fn drop(&mut self) {
         // don't do any more IO if we're crashing
@@ -454,7 +480,9 @@ impl Drop for Log {
         }
 
         if !self.config.temporary {
-            self.config.file.sync_all().unwrap();
+            if let Err(e) = self.config.sync_log() {
+                error!("failed to sync the log from IoBufs::drop: {}", e);
+            }
         }
 
         debug!("IoBufs dropped");
